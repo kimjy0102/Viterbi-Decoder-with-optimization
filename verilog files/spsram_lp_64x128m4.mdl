@@ -1,0 +1,1372 @@
+
+
+/****************************************************************************
+
+                                                               copyright 2001
+                                                     SAMSUNG Electronics corp.
+                                                          all rights reserved.
+
+   -- LIBRARY         : STD150E
+   -- LANGUAGE        : Verilog-HDL
+   -- MEMORY TYPE     : spsram :SINGLE PORT SYNCHRONOUS RAM .
+   -- CONFIGURATION   : Depth=64, Bits=128, Ymux=4.
+   -- AUTHOR(S)       : Dae Seo, Cha
+   -- REVISION        : 2001.08.30 (V1.0)
+   -- FILE NAME       : spsram_lp_64x128m4.mdlp
+
+----------------------------------------------------------------------------
+   Single Port Synchronous RAM WITH :
+
+      CK   clock input (this is actually clock)
+      A    address port
+      DI   data input
+      DOUT data output
+      CSN  active low chip select (power down)
+      WEN  active low write enable
+      OEN  active low output drive enable (tri-state outputs)
+ 
+      word_width   default word width (= 8)
+      word_depth   default RAM depth (= 32)
+      addr_width   default address width (= 5)
+
+Note : 1. For faster data loading operations, PRE-DATA-LOAD routine has been
+            provided.
+            MEMORY_DATA_FILE parameter is used to specify the name of the data file
+            to be loaded. It is initialized to a NULL value.
+            To use this capability, Please refer to Memory Simulation Guide:
+            $sec_verilog(vcs)/documentation/memory_guide.ps
+         2. To suppress input unknown related warning message,
+            use +define+no_mem_message 
+         3. To simulate every 1ps(timescale 1ns/1ps),
+            use +define+opt_ts_1ps 
+
+----------------------------------------------------------------------------------------------------------------------
+The confidential and proprietary information contained in this file may only be used by a person 
+authorised under and to the extent permitted by a subsisting licensing agreement from Samsung Electronics.
+
+This entire notice must be reproduced on all copies of this file and copies of this file may only be made by a person 
+if such person is permitted to do so under the terms of a subsisting license agreement from Samsung Electronics.
+
+Modification of this file is not permitted for any one and any case. 
+
+Samsung Electronics has no responsibility for any problem caused by unpermitted modification of this file.
+
+***************************************************************************/
+
+ `ifdef opt_ts_1ps
+    `timescale 1ns / 1ps
+ `else
+    `timescale 1ns / 10ps
+ `endif
+// support for Verifault
+`suppress_faults
+`enable_portfaults
+
+// required for SDF back-annotation
+`celldefine
+
+module spsram_lp_64x128m4 (CK, CSN, WEN, OEN, A, DI, DOUT);
+
+   // these define the size of the ram
+   parameter
+      word_width  =  128, 
+      word_depth  =  64, 
+      addr_width  =  6; 
+
+   parameter
+      wordx            = 128'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ,
+      wordz            = 128'bzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz ,
+      addrx            = 6'bxxxxxx ;
+
+   output [word_width-1:0] DOUT;
+   input  [word_width-1:0] DI;
+   input  [addr_width-1:0] A;
+ 
+   input  CSN, OEN, WEN, CK;
+ 
+   reg  [addr_width-1:0] Ax;        // internal address register
+   reg  [word_width-1:0] DIx;       // internal data register
+   wire [word_width-1:0] DOUTx;     // internal output register
+   wire [word_width-1:0] di_int;    // internal data
+   wire [addr_width-1:0] addr_int;  // internal address
+
+   integer i; // index variable
+ 
+   reg [word_width-1:0] mem[0:word_depth-1],  // RAM array
+                           outreg,outreg_tmp;   // outreg_tmp for oen low operation
+ 
+   reg VIO_A_CK_SU, VIO_CK_A_HD,       // ADDR to CK setup & hold violation routine
+       VIO_DI_CK_SU, VIO_CK_DI_HD,     // DI to CK setup & hold violation routine
+       VIO_WEN_CK_SU, VIO_CK_WEN_HD,   // WEN to CK hold time violation routine
+       VIO_CSN_CK_SU, VIO_CK_CSN_HD,   // CSN to CK setup/hold time violation routine
+       VIO_CK_PWL, VIO_CK_PWH,         // CK pulse width low, high violation
+       VIO_CK_CYC,                     // CK pulse width low, high violation.
+       ValidA;                         // address out-of-range flag
+    reg    VIO_FALSE;
+   reg lastCK;
+   reg csn_reg;
+   reg oen_reg;       // For three-state enable
+   wire csn_wire;     // For timing checks in csn_latch 
+    reg   check_false;
+    wire  check_false_w;
+ 
+   reg [addr_width - 1:0] alatch;  // input address latch
+   reg [addr_width - 1:0] lastAx;  // input address latch
+ 
+   // -- 000730
+   reg latched_wen;
+   reg invalid_flag;
+   event e_CK_CHANGE;
+
+
+/****************** PRE-DATA-LOAD ROUTINE **********************/
+ 
+ parameter MEMORY_DATA_FILE = "";
+ 
+ initial
+ if (MEMORY_DATA_FILE != "") begin
+    $readmemb(MEMORY_DATA_FILE, mem);
+    $display(">> Note : RAM instance, %m is running with an external data file called %s.",MEMORY_DATA_FILE);
+    $display("          This PRE-DATA-LOADING feature is used for faster data loading of RAM");
+    $display("          to reduce simulation run time. But, Please remember this :");
+    $display("          Because this behavior is not identical with physical memory operation,");
+    $display("          this feature should not be used in real simulation.");
+    $display("");
+ end
+ 
+/****************************************************************/
+// For MIPD
+   buf #0 (wen_int, WEN);
+   buf #0 (clk_int, CK);
+   buf #0 (csn_int, CSN);
+   buf #0 (oen_int, OEN); 
+
+   or (CSN_WEN, csn_int, wen_int);
+
+   bufif0 (DOUT[0], DOUTx[0], oen_reg);
+   bufif0 (DOUT[1], DOUTx[1], oen_reg);
+   bufif0 (DOUT[2], DOUTx[2], oen_reg);
+   bufif0 (DOUT[3], DOUTx[3], oen_reg);
+   bufif0 (DOUT[4], DOUTx[4], oen_reg);
+   bufif0 (DOUT[5], DOUTx[5], oen_reg);
+   bufif0 (DOUT[6], DOUTx[6], oen_reg);
+   bufif0 (DOUT[7], DOUTx[7], oen_reg);
+   bufif0 (DOUT[8], DOUTx[8], oen_reg);
+   bufif0 (DOUT[9], DOUTx[9], oen_reg);
+   bufif0 (DOUT[10], DOUTx[10], oen_reg);
+   bufif0 (DOUT[11], DOUTx[11], oen_reg);
+   bufif0 (DOUT[12], DOUTx[12], oen_reg);
+   bufif0 (DOUT[13], DOUTx[13], oen_reg);
+   bufif0 (DOUT[14], DOUTx[14], oen_reg);
+   bufif0 (DOUT[15], DOUTx[15], oen_reg);
+   bufif0 (DOUT[16], DOUTx[16], oen_reg);
+   bufif0 (DOUT[17], DOUTx[17], oen_reg);
+   bufif0 (DOUT[18], DOUTx[18], oen_reg);
+   bufif0 (DOUT[19], DOUTx[19], oen_reg);
+   bufif0 (DOUT[20], DOUTx[20], oen_reg);
+   bufif0 (DOUT[21], DOUTx[21], oen_reg);
+   bufif0 (DOUT[22], DOUTx[22], oen_reg);
+   bufif0 (DOUT[23], DOUTx[23], oen_reg);
+   bufif0 (DOUT[24], DOUTx[24], oen_reg);
+   bufif0 (DOUT[25], DOUTx[25], oen_reg);
+   bufif0 (DOUT[26], DOUTx[26], oen_reg);
+   bufif0 (DOUT[27], DOUTx[27], oen_reg);
+   bufif0 (DOUT[28], DOUTx[28], oen_reg);
+   bufif0 (DOUT[29], DOUTx[29], oen_reg);
+   bufif0 (DOUT[30], DOUTx[30], oen_reg);
+   bufif0 (DOUT[31], DOUTx[31], oen_reg);
+   bufif0 (DOUT[32], DOUTx[32], oen_reg);
+   bufif0 (DOUT[33], DOUTx[33], oen_reg);
+   bufif0 (DOUT[34], DOUTx[34], oen_reg);
+   bufif0 (DOUT[35], DOUTx[35], oen_reg);
+   bufif0 (DOUT[36], DOUTx[36], oen_reg);
+   bufif0 (DOUT[37], DOUTx[37], oen_reg);
+   bufif0 (DOUT[38], DOUTx[38], oen_reg);
+   bufif0 (DOUT[39], DOUTx[39], oen_reg);
+   bufif0 (DOUT[40], DOUTx[40], oen_reg);
+   bufif0 (DOUT[41], DOUTx[41], oen_reg);
+   bufif0 (DOUT[42], DOUTx[42], oen_reg);
+   bufif0 (DOUT[43], DOUTx[43], oen_reg);
+   bufif0 (DOUT[44], DOUTx[44], oen_reg);
+   bufif0 (DOUT[45], DOUTx[45], oen_reg);
+   bufif0 (DOUT[46], DOUTx[46], oen_reg);
+   bufif0 (DOUT[47], DOUTx[47], oen_reg);
+   bufif0 (DOUT[48], DOUTx[48], oen_reg);
+   bufif0 (DOUT[49], DOUTx[49], oen_reg);
+   bufif0 (DOUT[50], DOUTx[50], oen_reg);
+   bufif0 (DOUT[51], DOUTx[51], oen_reg);
+   bufif0 (DOUT[52], DOUTx[52], oen_reg);
+   bufif0 (DOUT[53], DOUTx[53], oen_reg);
+   bufif0 (DOUT[54], DOUTx[54], oen_reg);
+   bufif0 (DOUT[55], DOUTx[55], oen_reg);
+   bufif0 (DOUT[56], DOUTx[56], oen_reg);
+   bufif0 (DOUT[57], DOUTx[57], oen_reg);
+   bufif0 (DOUT[58], DOUTx[58], oen_reg);
+   bufif0 (DOUT[59], DOUTx[59], oen_reg);
+   bufif0 (DOUT[60], DOUTx[60], oen_reg);
+   bufif0 (DOUT[61], DOUTx[61], oen_reg);
+   bufif0 (DOUT[62], DOUTx[62], oen_reg);
+   bufif0 (DOUT[63], DOUTx[63], oen_reg);
+   bufif0 (DOUT[64], DOUTx[64], oen_reg);
+   bufif0 (DOUT[65], DOUTx[65], oen_reg);
+   bufif0 (DOUT[66], DOUTx[66], oen_reg);
+   bufif0 (DOUT[67], DOUTx[67], oen_reg);
+   bufif0 (DOUT[68], DOUTx[68], oen_reg);
+   bufif0 (DOUT[69], DOUTx[69], oen_reg);
+   bufif0 (DOUT[70], DOUTx[70], oen_reg);
+   bufif0 (DOUT[71], DOUTx[71], oen_reg);
+   bufif0 (DOUT[72], DOUTx[72], oen_reg);
+   bufif0 (DOUT[73], DOUTx[73], oen_reg);
+   bufif0 (DOUT[74], DOUTx[74], oen_reg);
+   bufif0 (DOUT[75], DOUTx[75], oen_reg);
+   bufif0 (DOUT[76], DOUTx[76], oen_reg);
+   bufif0 (DOUT[77], DOUTx[77], oen_reg);
+   bufif0 (DOUT[78], DOUTx[78], oen_reg);
+   bufif0 (DOUT[79], DOUTx[79], oen_reg);
+   bufif0 (DOUT[80], DOUTx[80], oen_reg);
+   bufif0 (DOUT[81], DOUTx[81], oen_reg);
+   bufif0 (DOUT[82], DOUTx[82], oen_reg);
+   bufif0 (DOUT[83], DOUTx[83], oen_reg);
+   bufif0 (DOUT[84], DOUTx[84], oen_reg);
+   bufif0 (DOUT[85], DOUTx[85], oen_reg);
+   bufif0 (DOUT[86], DOUTx[86], oen_reg);
+   bufif0 (DOUT[87], DOUTx[87], oen_reg);
+   bufif0 (DOUT[88], DOUTx[88], oen_reg);
+   bufif0 (DOUT[89], DOUTx[89], oen_reg);
+   bufif0 (DOUT[90], DOUTx[90], oen_reg);
+   bufif0 (DOUT[91], DOUTx[91], oen_reg);
+   bufif0 (DOUT[92], DOUTx[92], oen_reg);
+   bufif0 (DOUT[93], DOUTx[93], oen_reg);
+   bufif0 (DOUT[94], DOUTx[94], oen_reg);
+   bufif0 (DOUT[95], DOUTx[95], oen_reg);
+   bufif0 (DOUT[96], DOUTx[96], oen_reg);
+   bufif0 (DOUT[97], DOUTx[97], oen_reg);
+   bufif0 (DOUT[98], DOUTx[98], oen_reg);
+   bufif0 (DOUT[99], DOUTx[99], oen_reg);
+   bufif0 (DOUT[100], DOUTx[100], oen_reg);
+   bufif0 (DOUT[101], DOUTx[101], oen_reg);
+   bufif0 (DOUT[102], DOUTx[102], oen_reg);
+   bufif0 (DOUT[103], DOUTx[103], oen_reg);
+   bufif0 (DOUT[104], DOUTx[104], oen_reg);
+   bufif0 (DOUT[105], DOUTx[105], oen_reg);
+   bufif0 (DOUT[106], DOUTx[106], oen_reg);
+   bufif0 (DOUT[107], DOUTx[107], oen_reg);
+   bufif0 (DOUT[108], DOUTx[108], oen_reg);
+   bufif0 (DOUT[109], DOUTx[109], oen_reg);
+   bufif0 (DOUT[110], DOUTx[110], oen_reg);
+   bufif0 (DOUT[111], DOUTx[111], oen_reg);
+   bufif0 (DOUT[112], DOUTx[112], oen_reg);
+   bufif0 (DOUT[113], DOUTx[113], oen_reg);
+   bufif0 (DOUT[114], DOUTx[114], oen_reg);
+   bufif0 (DOUT[115], DOUTx[115], oen_reg);
+   bufif0 (DOUT[116], DOUTx[116], oen_reg);
+   bufif0 (DOUT[117], DOUTx[117], oen_reg);
+   bufif0 (DOUT[118], DOUTx[118], oen_reg);
+   bufif0 (DOUT[119], DOUTx[119], oen_reg);
+   bufif0 (DOUT[120], DOUTx[120], oen_reg);
+   bufif0 (DOUT[121], DOUTx[121], oen_reg);
+   bufif0 (DOUT[122], DOUTx[122], oen_reg);
+   bufif0 (DOUT[123], DOUTx[123], oen_reg);
+   bufif0 (DOUT[124], DOUTx[124], oen_reg);
+   bufif0 (DOUT[125], DOUTx[125], oen_reg);
+   bufif0 (DOUT[126], DOUTx[126], oen_reg);
+   bufif0 (DOUT[127], DOUTx[127], oen_reg);
+
+   buf #0 (di_int[0], DI[0]);
+   buf #0 (di_int[1], DI[1]);
+   buf #0 (di_int[2], DI[2]);
+   buf #0 (di_int[3], DI[3]);
+   buf #0 (di_int[4], DI[4]);
+   buf #0 (di_int[5], DI[5]);
+   buf #0 (di_int[6], DI[6]);
+   buf #0 (di_int[7], DI[7]);
+   buf #0 (di_int[8], DI[8]);
+   buf #0 (di_int[9], DI[9]);
+   buf #0 (di_int[10], DI[10]);
+   buf #0 (di_int[11], DI[11]);
+   buf #0 (di_int[12], DI[12]);
+   buf #0 (di_int[13], DI[13]);
+   buf #0 (di_int[14], DI[14]);
+   buf #0 (di_int[15], DI[15]);
+   buf #0 (di_int[16], DI[16]);
+   buf #0 (di_int[17], DI[17]);
+   buf #0 (di_int[18], DI[18]);
+   buf #0 (di_int[19], DI[19]);
+   buf #0 (di_int[20], DI[20]);
+   buf #0 (di_int[21], DI[21]);
+   buf #0 (di_int[22], DI[22]);
+   buf #0 (di_int[23], DI[23]);
+   buf #0 (di_int[24], DI[24]);
+   buf #0 (di_int[25], DI[25]);
+   buf #0 (di_int[26], DI[26]);
+   buf #0 (di_int[27], DI[27]);
+   buf #0 (di_int[28], DI[28]);
+   buf #0 (di_int[29], DI[29]);
+   buf #0 (di_int[30], DI[30]);
+   buf #0 (di_int[31], DI[31]);
+   buf #0 (di_int[32], DI[32]);
+   buf #0 (di_int[33], DI[33]);
+   buf #0 (di_int[34], DI[34]);
+   buf #0 (di_int[35], DI[35]);
+   buf #0 (di_int[36], DI[36]);
+   buf #0 (di_int[37], DI[37]);
+   buf #0 (di_int[38], DI[38]);
+   buf #0 (di_int[39], DI[39]);
+   buf #0 (di_int[40], DI[40]);
+   buf #0 (di_int[41], DI[41]);
+   buf #0 (di_int[42], DI[42]);
+   buf #0 (di_int[43], DI[43]);
+   buf #0 (di_int[44], DI[44]);
+   buf #0 (di_int[45], DI[45]);
+   buf #0 (di_int[46], DI[46]);
+   buf #0 (di_int[47], DI[47]);
+   buf #0 (di_int[48], DI[48]);
+   buf #0 (di_int[49], DI[49]);
+   buf #0 (di_int[50], DI[50]);
+   buf #0 (di_int[51], DI[51]);
+   buf #0 (di_int[52], DI[52]);
+   buf #0 (di_int[53], DI[53]);
+   buf #0 (di_int[54], DI[54]);
+   buf #0 (di_int[55], DI[55]);
+   buf #0 (di_int[56], DI[56]);
+   buf #0 (di_int[57], DI[57]);
+   buf #0 (di_int[58], DI[58]);
+   buf #0 (di_int[59], DI[59]);
+   buf #0 (di_int[60], DI[60]);
+   buf #0 (di_int[61], DI[61]);
+   buf #0 (di_int[62], DI[62]);
+   buf #0 (di_int[63], DI[63]);
+   buf #0 (di_int[64], DI[64]);
+   buf #0 (di_int[65], DI[65]);
+   buf #0 (di_int[66], DI[66]);
+   buf #0 (di_int[67], DI[67]);
+   buf #0 (di_int[68], DI[68]);
+   buf #0 (di_int[69], DI[69]);
+   buf #0 (di_int[70], DI[70]);
+   buf #0 (di_int[71], DI[71]);
+   buf #0 (di_int[72], DI[72]);
+   buf #0 (di_int[73], DI[73]);
+   buf #0 (di_int[74], DI[74]);
+   buf #0 (di_int[75], DI[75]);
+   buf #0 (di_int[76], DI[76]);
+   buf #0 (di_int[77], DI[77]);
+   buf #0 (di_int[78], DI[78]);
+   buf #0 (di_int[79], DI[79]);
+   buf #0 (di_int[80], DI[80]);
+   buf #0 (di_int[81], DI[81]);
+   buf #0 (di_int[82], DI[82]);
+   buf #0 (di_int[83], DI[83]);
+   buf #0 (di_int[84], DI[84]);
+   buf #0 (di_int[85], DI[85]);
+   buf #0 (di_int[86], DI[86]);
+   buf #0 (di_int[87], DI[87]);
+   buf #0 (di_int[88], DI[88]);
+   buf #0 (di_int[89], DI[89]);
+   buf #0 (di_int[90], DI[90]);
+   buf #0 (di_int[91], DI[91]);
+   buf #0 (di_int[92], DI[92]);
+   buf #0 (di_int[93], DI[93]);
+   buf #0 (di_int[94], DI[94]);
+   buf #0 (di_int[95], DI[95]);
+   buf #0 (di_int[96], DI[96]);
+   buf #0 (di_int[97], DI[97]);
+   buf #0 (di_int[98], DI[98]);
+   buf #0 (di_int[99], DI[99]);
+   buf #0 (di_int[100], DI[100]);
+   buf #0 (di_int[101], DI[101]);
+   buf #0 (di_int[102], DI[102]);
+   buf #0 (di_int[103], DI[103]);
+   buf #0 (di_int[104], DI[104]);
+   buf #0 (di_int[105], DI[105]);
+   buf #0 (di_int[106], DI[106]);
+   buf #0 (di_int[107], DI[107]);
+   buf #0 (di_int[108], DI[108]);
+   buf #0 (di_int[109], DI[109]);
+   buf #0 (di_int[110], DI[110]);
+   buf #0 (di_int[111], DI[111]);
+   buf #0 (di_int[112], DI[112]);
+   buf #0 (di_int[113], DI[113]);
+   buf #0 (di_int[114], DI[114]);
+   buf #0 (di_int[115], DI[115]);
+   buf #0 (di_int[116], DI[116]);
+   buf #0 (di_int[117], DI[117]);
+   buf #0 (di_int[118], DI[118]);
+   buf #0 (di_int[119], DI[119]);
+   buf #0 (di_int[120], DI[120]);
+   buf #0 (di_int[121], DI[121]);
+   buf #0 (di_int[122], DI[122]);
+   buf #0 (di_int[123], DI[123]);
+   buf #0 (di_int[124], DI[124]);
+   buf #0 (di_int[125], DI[125]);
+   buf #0 (di_int[126], DI[126]);
+   buf #0 (di_int[127], DI[127]);
+ 
+   buf #0 (addr_int[0], A[0]);
+   buf #0 (addr_int[1], A[1]);
+   buf #0 (addr_int[2], A[2]);
+   buf #0 (addr_int[3], A[3]);
+   buf #0 (addr_int[4], A[4]);
+   buf #0 (addr_int[5], A[5]);
+
+  `protect
+   `ifdef functional_mode
+   `else
+      // only include timing checks during behavioural modelling
+   specify
+      specparam
+      clk_cyc= 0.01,   // CK cycle time
+      minckh = 0.01 ,  // CK pulse width high
+      minckl = 0.01 ,  // CK pulse width low
+      tcsck  = 0.01 ,  // CSN to CK setup time
+      tckcs  = 0.01 ,  // CK to CSN hold time
+      tweck  = 0.01 ,  // WEN to CK setup time
+      tckwe  = 0.01 ,  // CK to WEN hold time
+      tadck  = 0.01 ,  // ADDR to CK setup time
+      tckad  = 0.01 ,  // CK to ADDR hold time
+      tdick  = 0.01 ,  // DI to CK setup time
+      tckdi  = 0.01 ;  // CK to DI hold time
+
+      $width  (posedge CK &&& CSN == 1'b0, minckh, 0, VIO_CK_PWH);
+      $width  (negedge CK &&& csn_wire == 1'b0, minckl, 0, VIO_CK_PWL);
+      $period (posedge CK &&& CSN == 1'b0, clk_cyc, VIO_CK_CYC);
+
+      $setup (posedge CSN, posedge CK, tcsck, VIO_CSN_CK_SU);
+      $hold  (posedge CK, posedge CSN, tckcs, VIO_CK_CSN_HD);
+      $setup (negedge CSN, posedge CK, tcsck, VIO_CSN_CK_SU);
+      $hold  (posedge CK, negedge CSN, tckcs, VIO_CK_CSN_HD);
+
+      $setup (posedge WEN, posedge CK &&& CSN == 0, tweck,   VIO_WEN_CK_SU); 
+      $hold  (posedge CK &&& CSN == 0, posedge WEN, tckwe,   VIO_CK_WEN_HD); 
+      $setup (negedge WEN, posedge CK &&& CSN == 0, tweck,   VIO_WEN_CK_SU); 
+      $hold  (posedge CK &&& CSN == 0, negedge WEN, tckwe,   VIO_CK_WEN_HD); 
+
+      $setup (A[0], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[0], tckad, VIO_CK_A_HD);
+      $setup (A[1], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[1], tckad, VIO_CK_A_HD);
+      $setup (A[2], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[2], tckad, VIO_CK_A_HD);
+      $setup (A[3], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[3], tckad, VIO_CK_A_HD);
+      $setup (A[4], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[4], tckad, VIO_CK_A_HD);
+      $setup (A[5], posedge CK &&& CSN == 0, tadck, VIO_A_CK_SU);
+      $hold (posedge CK &&& CSN == 0, A[5], tckad, VIO_CK_A_HD);
+
+      $setup  (DI[0], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[0], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[1], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[1], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[2], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[2], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[3], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[3], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[4], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[4], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[5], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[5], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[6], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[6], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[7], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[7], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[8], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[8], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[9], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[9], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[10], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[10], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[11], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[11], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[12], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[12], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[13], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[13], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[14], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[14], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[15], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[15], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[16], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[16], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[17], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[17], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[18], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[18], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[19], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[19], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[20], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[20], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[21], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[21], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[22], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[22], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[23], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[23], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[24], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[24], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[25], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[25], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[26], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[26], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[27], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[27], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[28], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[28], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[29], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[29], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[30], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[30], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[31], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[31], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[32], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[32], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[33], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[33], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[34], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[34], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[35], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[35], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[36], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[36], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[37], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[37], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[38], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[38], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[39], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[39], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[40], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[40], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[41], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[41], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[42], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[42], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[43], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[43], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[44], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[44], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[45], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[45], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[46], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[46], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[47], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[47], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[48], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[48], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[49], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[49], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[50], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[50], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[51], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[51], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[52], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[52], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[53], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[53], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[54], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[54], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[55], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[55], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[56], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[56], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[57], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[57], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[58], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[58], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[59], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[59], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[60], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[60], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[61], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[61], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[62], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[62], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[63], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[63], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[64], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[64], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[65], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[65], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[66], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[66], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[67], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[67], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[68], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[68], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[69], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[69], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[70], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[70], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[71], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[71], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[72], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[72], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[73], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[73], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[74], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[74], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[75], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[75], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[76], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[76], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[77], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[77], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[78], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[78], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[79], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[79], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[80], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[80], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[81], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[81], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[82], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[82], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[83], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[83], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[84], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[84], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[85], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[85], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[86], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[86], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[87], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[87], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[88], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[88], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[89], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[89], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[90], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[90], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[91], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[91], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[92], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[92], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[93], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[93], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[94], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[94], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[95], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[95], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[96], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[96], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[97], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[97], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[98], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[98], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[99], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[99], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[100], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[100], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[101], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[101], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[102], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[102], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[103], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[103], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[104], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[104], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[105], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[105], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[106], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[106], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[107], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[107], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[108], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[108], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[109], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[109], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[110], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[110], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[111], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[111], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[112], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[112], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[113], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[113], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[114], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[114], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[115], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[115], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[116], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[116], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[117], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[117], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[118], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[118], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[119], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[119], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[120], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[120], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[121], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[121], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[122], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[122], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[123], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[123], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[124], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[124], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[125], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[125], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[126], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[126], tckdi, VIO_CK_DI_HD );
+      $setup  (DI[127], posedge CK &&& CSN_WEN == 0, tdick, VIO_DI_CK_SU );
+      $hold  (posedge CK &&& CSN_WEN == 0, DI[127], tckdi, VIO_CK_DI_HD );
+
+        $hold (posedge CK &&& check_false_w == 1'b0, posedge OEN &&& check_false_w == 1'b0, 0.01,  VIO_FALSE);
+   endspecify
+   `endif
+
+   `endprotect
+   /******************* DELAY CONSTANTS *****************/
+   parameter CK_DOUT_01    =       1;
+   parameter CK_DOUT_10    =       1;
+
+   parameter CK_DOUT_OHD   =       1;
+
+   parameter OEN_DOUT_01  =       1;
+   parameter OEN_DOUT_10  =       1;
+
+   parameter OEN_DOUT_Z1  =       1;
+   parameter OEN_DOUT_Z0  =       1;
+   parameter OEN_DOUT_OHD =       1;
+
+   parameter OEN_DOUT_0Z  =       1;
+   parameter OEN_DOUT_1Z  =       1;
+   /******************* END PARAMETER DECLARATIONS ******/
+   `protect
+   assign DOUTx = outreg;
+   assign csn_wire = csn_reg;
+    assign check_false_w = check_false;
+
+
+   initial ValidA = 1; // assume valid address at start
+
+`ifdef functional_mode
+`else
+	`ifdef modelsim
+		`annotate_inst U1();
+	`else
+    initial begin
+       if( CK_DOUT_01 == 1 && CK_DOUT_OHD == 1) begin
+          $display("************************** Memory Simulation Guide **********************\n");
+          $display(" * Simulation is terminated due to no timing data for memory or datapath.");
+          $display(" * This message was generated from memory or datapath model.");
+          $display(" * If your design contains memory or datapath cells, you should following     ");
+          $display("   the simulation guide as shown below.\n");
+          $display("   case 1) Pre/Post simulation with back-annotation timing file.");
+          $display("           You should include annoatate_designname.v(the file which was");
+          $display("           generated by CubicDelay). The following shows one of the examples.");
+          $display("           ex) verilog my_test_bench.v my_design.v -v library.v \\ ");
+          $display("               sparam_32x4m4b1.mdlp annotate_my_design.v \n");
+          $display("   case 2) Functional simulation without back-annotation timing file.");
+          $display("           You should include +define+functional_mode in simulation command.");
+          $display("           ex) verilog my_test_bench.v my_design.v -v library.v \\ ");
+          $display("               sparam_32x4m4b1.mdlp +define+functional_mode \n");
+          $display(" * For more information,");
+          $display("   Please see the $sec_verilog(vcs)/documentation/memory_guide.ps file ");
+          $display(" * Instance name : %m");
+          $display("*************************************************************************\n\n");
+`ifdef no_sim_halt
+`else
+          $finish;
+`endif
+       end
+    end
+	`endif
+`endif
+
+    initial
+       check_false = 1'b1;
+
+/* Modeling for Tri-State output control */
+   always @(negedge oen_int)
+      begin : oen_negedge
+         disable oen_posedge;
+         if( oen_int == 1'b0 )
+            fork
+               #OEN_DOUT_OHD oen_reg = 1'bx;
+               #OEN_DOUT_01 oen_reg = oen_int;
+            join
+         else
+            #OEN_DOUT_OHD oen_reg = oen_int;
+      end
+   always @(posedge oen_int)
+      begin : oen_posedge
+         disable oen_negedge;
+         if( oen_int === 1'b1)
+            #OEN_DOUT_0Z oen_reg = oen_int;
+         else
+            #OEN_DOUT_OHD oen_reg = oen_int;
+      end
+
+   always @(clk_int)
+      begin
+         if( lastCK == 1'b1 && clk_int == 0) begin
+            // Ignore falling edge CK
+            invalid_flag = 0; 
+         end
+         else if( (csn_int == 1) && ( (lastCK == 1'b1 && clk_int === 1'bx) || (lastCK === 1'bx && clk_int == 0))) begin
+            // no operation
+         end
+         else begin
+            disable NORMAL;
+            #0 -> e_CK_CHANGE;
+         end
+         #0 lastCK = clk_int;
+         #0 lastAx = alatch;
+      end
+
+   always @(e_CK_CHANGE) 
+      begin : NORMAL
+         // always latch the input A at CK rise
+         // implement rising edge
+         if ( (lastCK == 1'b0 && clk_int == 1'b1) || (lastCK === 1'bx && clk_int == 1'b1) || (lastCK == 1'b0 && clk_int === 1'bx) )
+            begin
+               alatch = Ax;
+               csn_reg = csn_int;
+               check_valid_address;
+	       DIx = di_int;
+               latched_wen = wen_int; // -- 000730
+            end
+
+         // to check hold timing violation by invalid clock rising 
+         if ( (lastCK === 1'bx && clk_int == 1'b1) ) invalid_flag = 1;
+         else if ( clk_int == 1'b0 ) invalid_flag = 0; 
+
+         if( (lastCK === 1'b1 && clk_int === 1'bx) || (lastCK === 1'bx && clk_int === 1'b0)) begin
+            // Robust unknown clock -- 000730
+            if ( csn_int == 1'b0 || csn_int === 1'bx ) begin
+               if ( wen_int == 1'b0 || wen_int === 1'bx ) begin 
+                  `ifdef no_mem_message
+                  `else
+                     $display("Fatal Error(DF/RF) : CK is unknown in write mode on %m at %t",$realtime);
+                  `endif
+                  write_mem_x;
+                  write_out_x;
+               end
+               else begin
+                  `ifdef no_mem_message
+                  `else
+                      $display("Fatal Error(DF/RF) : CK is unknown in read mode on %m at %t",$realtime);
+                  `endif
+                  write_mem_x;
+                  write_out_x;
+               end 
+            end
+         end
+         else begin
+         casez ({clk_int,  csn_reg , wen_int, ValidA})
+            // valid write (1 permutation)
+            4'b1001:
+                begin
+                   if(lastCK === 1'bx) begin
+                      `ifdef no_mem_message
+                      `else
+                      // -- 000730
+                      $display("Fatal Error(DF/RF) : Invalid CK rising in write mode on %m at %t",$realtime);
+                      `endif
+                      write_mem_x; // -- 000730
+                      write_out_x;
+                   end
+                   else
+                      write_cycle;
+                end
+
+            // valid read (1 permutation)
+            4'b1011:
+                begin
+                   if(lastCK === 1'bx) begin
+                      `ifdef no_mem_message
+                      `else
+                      // -- 000730
+                      $display("Fatal Error(DF/RF) : Invalid CK rising in read mode on %m at %t",$realtime);
+                      `endif
+                      write_mem_x;  
+                      write_out_x;  
+                   end
+                   else
+                      READ(CK_DOUT_OHD,CK_DOUT_01);
+                end
+               
+
+            // null event designators (45 permutations)
+            4'b0???,
+            4'b?1??:
+               begin
+                  // do nothing; null event
+               end
+
+            // illegal event designators; write cycle (4 permutations)
+            // this is a tricky case; since CK is x, WEN latched address
+            // is ambiguous. 
+            4'bx?x1:
+               begin
+                  `ifdef no_mem_message
+                  `else
+                  // -- 000730
+                  $display("Fatal Error(RF/DF) : Invalid CK rising in write mode on %m at %t",$realtime);
+                  `endif
+                  write_mem_x; // -- 000730
+                  write_out_x;
+               end
+            4'bx?01:
+               begin
+                  `ifdef no_mem_message
+                  `else
+                  // -- 000730
+                  $display("Fatal Error(RF/DF) : Invalid CK rising in write mode on %m at %t",$realtime);
+                  `endif
+                  write_mem_x; // -- 000730
+                  write_out_x;
+               end
+
+            // illegal event designators; write cycle (1 permutations)
+            4'b??x1:
+               begin
+                  write_loc_x;
+                  write_out_x;
+               end
+            // illegal event designators; write cycle (2 permutations)
+            4'b??01:
+               begin
+                  write_loc_x;
+               end
+            // illegal event designators; read cycle (3 permutations)
+            4'b??11:
+               begin
+                  write_out_x;
+               end
+
+            // write with ambiguous address (1 permutation)
+            4'b100x:
+               begin
+                  write_mem_x;
+               end
+
+            // address is out-of-range; write cycle (7 permutations)
+            4'b??00,
+            4'b??x0:
+               begin
+                  `ifdef no_mem_message
+                  `else
+                  $display("Warning: ADDRESS out-of range on %m at %t",$realtime);
+                  `endif
+               end
+            // address is out-of-range; read cycle (4 permutations)
+            4'b??10:
+               begin
+                  write_out_x;
+               end
+
+            // illegal event designators with ambiguous address; write cycle (7 permutations)
+            4'b??0x:
+               begin
+                  `ifdef no_mem_message
+                  `else
+                  if (lastCK === 1'bx || clk_int  === 1'bx)
+                     $display("Fatal Error(RF/DF) : Invalid CK rising in write mode on %m at %t",$realtime);
+                  else
+                     $display("Fatal Error(DF) : Invalid CK rising in write mode on %m at %t",$realtime);
+                  `endif
+                  write_mem_x;
+                  if (lastCK === 1'bx || clk_int  === 1'bx) write_out_x;
+               end
+
+            4'b??xx:
+               begin
+                  write_mem_x;
+                  write_out_x; //990608
+               end
+
+            // illegal event designators with ambiguous address; read cycle (4 permutations)
+            4'b??1x:
+               begin
+                  write_out_x;
+               end
+
+            // default
+            default
+               begin
+                  // invalid input combinations.
+               end
+         endcase
+         end
+
+         outreg_tmp = outreg;
+         //lastCK = clk_int;
+      end
+
+   always @(addr_int)
+      begin
+        if (^addr_int === 1'bx)
+           begin
+              Ax = addrx;
+           end
+        else
+           begin
+              // otherwise, set the internal variable to input address
+              Ax = addr_int;
+           end
+      end
+
+   //
+   // Reaction for unknown CK(CSN event) 
+   //
+   always @(negedge csn_int) begin
+      if ( csn_int == 1'b0 || csn_int === 1'bx )  begin
+         if ( wen_int == 1'b0 || wen_int === 1'bx ) begin
+            if ( clk_int === 1'bx ) begin
+               #0 disable NORMAL;
+               `ifdef no_mem_message
+               `else
+               $display("Fatal Error(DF/RF) : CK is unknown in write mode on %m at %t",$realtime);
+               `endif
+               write_mem_x;
+               write_out_x;
+            end
+         end
+         else begin
+            if ( clk_int === 1'bx ) begin
+               #0 disable NORMAL;
+               `ifdef no_mem_message
+               `else
+               $display("Fatal Error(DF/RF) : CK is unknown in read mode on %m at %t",$realtime);
+               `endif
+               write_mem_x;
+               write_out_x;
+            end
+         end
+      end
+   end
+
+   //
+   // Reaction for unknown CK(WEN event)
+   //
+   always @(wen_int) begin
+      if ( csn_int == 1'b0 || csn_int === 1'bx ) begin
+         if ( wen_int == 1'b0 || wen_int === 1'bx ) begin
+            if ( clk_int === 1'bx ) begin
+               #0 disable NORMAL;
+               `ifdef no_mem_message
+               `else
+               $display("Fatal Error(DF/RF) : CK is unknown in write mode on %m at %t",$realtime);
+               `endif
+               write_mem_x;
+               write_out_x;
+            end
+         end
+         else begin
+            if ( clk_int === 1'bx ) begin
+               #0 disable NORMAL;
+               `ifdef no_mem_message
+               `else
+               $display("Fatal Error(DF/RF) : CK is unknown in read mode on %m at %t",$realtime);
+               `endif
+               write_mem_x;
+               write_out_x;
+            end
+         end
+      end
+   end
+   
+/* This is the routine for Timing violations */ 
+   always @(VIO_DI_CK_SU) 
+      begin
+         #0 ;
+         #0 ;
+         disable NORMAL;
+         if ( clk_int === 1'bx || lastCK === 1'bx) begin
+            $display("Tds - Fatal Error(DF/RF) : DI setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+            write_mem_x;
+            write_out_x;
+         end
+         else begin
+            $display("Tds - Error(WF) : DI setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+            write_loc_x; 
+         end
+      end
+
+   always @(VIO_CK_DI_HD)
+      begin
+         #0 ;
+         #0 ;
+         disable NORMAL;
+         if ( clk_int === 1'bx || invalid_flag == 1) begin
+            $display("Tdh - Fatal Error(DF/RF) : DI hold time to CK violation in write mode spsram_lp_64x128m4 at %t.",$realtime);
+            write_mem_x;
+            write_out_x;
+         end
+         else begin
+            $display("Tdh - Error(WF) : DI hold time to CK violation in write mode spsram_lp_64x128m4 at %t.",$realtime);
+            write_loc_x;
+         end
+      end
+
+   always @(VIO_CK_PWL)
+      begin
+         #0 ;
+         #0 ;
+	 if(latched_wen == 1'b0 || latched_wen === 1'bx) begin // -- 000730
+            disable NORMAL;
+	    $display("Tckl - Error(DF/RF) : Minimum CK pulse width low violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+	    $display("                    WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+	    write_mem_x;
+	    write_out_x;
+         end
+	 else begin
+            disable NORMAL;
+	    $display("Tckl - Error(DF/RF) : Minimum CK pulse width low violation in read mode on spsram_lp_64x128m4  at %t.",$realtime);
+	    $display("                      WHOLE MEMORY INVALID on spsram_lp_64x128m4  at %t.",$realtime);
+	    write_mem_x;
+	    write_out_x;
+         end
+      end
+
+   always @(VIO_CK_PWH)
+      begin
+         #0 ;
+         if(latched_wen == 1'b0 || latched_wen === 1'bx) begin // -- 000730
+            disable NORMAL;
+            if ( lastCK === 1'bx ) begin
+               $display("Tckh - Fatal Error(DF/RF) : Minimum CK pulse width high violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_mem_x;
+               write_out_x;
+            end
+            else begin
+               $display("Tckh - Error(WF) : Minimum CK pulse width high violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_loc_x;
+            end
+         end
+         else begin
+            disable NORMAL;
+            if ( lastCK === 1'bx ) begin
+               $display("Tckh - Fatal Error(DF/RF) : Minimum CK pulse width high violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+            end
+            else begin
+               $display("Tckh - Error(DF/RF) : Minimum CK pulse width high violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+            end
+            write_mem_x;
+            write_out_x;
+         end
+      end
+
+   always @(VIO_CK_CYC)
+      begin
+         #0 ;
+         #0 ;
+         // -- 000730
+         if(latched_wen == 1'b0 || latched_wen === 1'bx) begin
+            disable NORMAL;
+            $display("Tcyc - Error(DF/RF) : Minimum CK cycle time violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+            $display("                    WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+            write_mem_x;
+            write_out_x;
+         end
+         else begin
+            disable NORMAL;
+            $display("Tcyc - Error(DF/RF) : Minimum CK cycle time violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+            $display("                    WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+            write_mem_x;
+            write_out_x;
+         end
+      end
+
+   always @(VIO_WEN_CK_SU)
+      begin
+          #0 ;
+          #0 ;
+          disable NORMAL;
+          // -- 000730
+          if ( clk_int === 1'bx || lastCK === 1'bx) begin
+             $display("Tws - Fatal Error(DF/RF) : WEN setup time to CK violation on spsram_lp_64x128m4 at %t.",$realtime);
+             write_mem_x;
+             write_out_x;
+          end
+          else begin
+             $display("Tws - Error(RF/WF) : WEN setup time to CK violation on spsram_lp_64x128m4 at %t.",$realtime);
+             write_loc_x;
+             write_out_x;
+          end
+      end
+
+   always @(VIO_CK_WEN_HD)
+      begin
+         #0 ;
+         #0 ;
+         disable NORMAL;
+         // -- 000730
+         if ( clk_int === 1'bx || invalid_flag == 1) begin
+             $display("Twh - Error(DF/RF) : WEN hold time to CK violation on spsram_lp_64x128m4 at %t.",$realtime);
+             write_mem_x;
+             write_out_x;
+         end
+         else begin
+             $display("Twh - Error(RF/WF) : WEN hold time to CK violation on spsram_lp_64x128m4 at %t.",$realtime);
+             write_loc_x;
+             write_out_x;
+         end
+      end
+
+   always @(VIO_CSN_CK_SU)
+      begin
+         // -- 000730
+         #0 ;
+         #0 ;
+         if(wen_int === 1'b0 || wen_int === 1'bx)
+            begin
+                disable NORMAL;
+                // -- 000730
+                if ( clk_int === 1'bx || lastCK === 1'bx ) begin 
+                   $display("Tcs - Fatal Error(DF/RF) : CSN setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                   write_mem_x;
+                   write_out_x;
+                end
+                else begin
+                   $display("Tcs - Error(WF) : CSN setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                   write_loc_x;
+                end
+            end
+         else
+	    begin
+               disable NORMAL;
+	       $display("Tcs - Error(DF/RF) : CSN setup time to CK violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_mem_x;
+               write_out_x;
+	    end
+      end
+
+   always @(VIO_CK_CSN_HD)
+      begin
+         #0 ;
+         #0 ;
+         if(latched_wen === 1'b0 || latched_wen === 1'bx)
+            begin
+                disable NORMAL;
+                if ( clk_int === 1'bx || invalid_flag == 1) begin
+                   $display("Tch - Fatal Error(DF/RF) : CSN hold time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                   write_mem_x;
+                   write_out_x;
+                end
+                else begin
+                   $display("Tch - Error(WF) : CSN hold time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                   write_loc_x;
+                end
+            end
+         else
+            begin
+               disable NORMAL;
+               $display("Tch - Error(DF/RF) : CSN hold time to CK violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_mem_x;
+               write_out_x;
+            end
+      end
+
+   always @(VIO_A_CK_SU)
+      begin
+         #0 ;
+         #0 ;
+         if(wen_int === 1'b0 || wen_int === 1'bx)
+            begin
+               disable NORMAL;
+               if ( clk_int === 1'bx || lastCK === 1'bx) begin
+                  $display("Tas - Fatal Error(RF/DF) : ADDRESS setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                  $display("                  WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+                  write_mem_x; // if there is write mode -- DATA fail occur (970918)
+                  write_out_x; 
+               end
+               else begin
+                  $display("Tas - Error(DF) : ADDRESS setup time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                  $display("                  WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+                  write_mem_x; // if there is write mode -- DATA fail occur (970918)
+               end
+            end
+         else
+            begin
+               disable NORMAL;
+               $display("Tas - Error(DF/RF) : ADDRESS setup time to CK violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_mem_x; 
+               write_out_x; 
+            end
+      end
+
+   always @(VIO_CK_A_HD)
+      begin
+         #0 ;
+         #0 ;
+         if(latched_wen === 1'b0 || latched_wen === 1'bx)
+            begin
+               disable NORMAL;
+               if ( clk_int === 1'bx || invalid_flag == 1) begin
+                  $display("Tah - Fatal Error(RF/DF) : ADDRESS hold time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                  $display("                  WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+                  write_mem_x; // if there is write mode -- DATA fail occur (970918)
+                  write_out_x;
+               end
+               else begin
+                  $display("Tah - Error(DF) : ADDRESS hold time to CK violation in write mode on spsram_lp_64x128m4 at %t.",$realtime);
+                  $display("                  WHOLE MEMORY INVALID on spsram_lp_64x128m4 at %t.",$realtime);
+                  write_mem_x; // if there is write mode -- DATA fail occur (970918)
+               end
+            end
+         else
+            begin
+               disable NORMAL;
+               $display("Tah - Error(DF/RF) : ADDRESS hold time to CK violation in read mode on spsram_lp_64x128m4 at %t.",$realtime);
+               write_mem_x;
+               write_out_x;
+            end
+      end
+
+
+// Task and Functiions 
+   task write_mem_x;
+      begin
+         // fill entire memory with unknowns
+         for (i = 0; i < word_depth; i = i + 1)
+            mem[i] = wordx;
+      end
+   endtask
+
+   task write_loc_x;
+      begin
+         mem[alatch] = wordx;
+      end
+   endtask
+
+   task write_out_x;
+      begin
+         #CK_DOUT_OHD outreg = wordx;
+      end
+   endtask
+
+   task write_cycle;
+      begin
+         mem[alatch] = DIx;
+      end
+   endtask
+
+   task READ;
+      input T_ohd,T_acc;
+      real T_ohd, T_acc ;
+      fork
+         if((outreg === mem[alatch]) && (alatch === lastAx)) ;
+         else
+            #T_ohd outreg = wordx;
+         #T_acc outreg = mem[alatch];
+      join
+   endtask
+   task check_valid_address;
+      begin
+         ValidA = 1'b1;
+         if (Ax[0] === 1'bx)
+            ValidA = 1'bx;
+         else if ( Ax > word_depth-1 ) begin
+                ValidA = 1'b0;
+         end
+      end
+   endtask
+
+  `endprotect
+endmodule 
+
+`endcelldefine
+`disable_portfaults
+`nosuppress_faults
